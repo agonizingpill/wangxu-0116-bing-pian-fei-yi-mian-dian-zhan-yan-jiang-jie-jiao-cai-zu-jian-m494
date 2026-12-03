@@ -19,19 +19,23 @@ def ranked_fragments(conn,station):
     ).fetchall(),score_default,scores
 
 
-def choose(station, rows, default, probabilities):
-    groups={kind:[] for kind in manuals.PARTS}
+def choose(station, rows, default, probabilities, *, phases=None, budget=None):
+    phases=manuals.PARTS if phases is None else tuple(phases)
+    budget=station["mins"] if budget is None else budget
+    groups={kind:[] for kind in phases}
     for row in rows:
+        if row["kind"] not in groups:
+            continue
         score=probabilities.get(row["code"],default)
         groups[row["kind"]].append((row,score))
     # Keep the shortest best-scoring excerpt at each minute length. This preserves the optimum feasible bundle.
     options=[]
-    for kind in manuals.PARTS:
+    for kind in phases:
         explicit={}
         for row,score in sorted(groups[kind],key=lambda item:(-item[1],item[0]["code"])):
             explicit.setdefault(row["minutes"],(row,score))
         options.append(list(explicit.values()))
-    fits=(pick for pick in product(*options) if sum(r["minutes"] for r,_ in pick)<=station["mins"])
+    fits=(pick for pick in product(*options) if sum(r["minutes"] for r,_ in pick)<=budget)
     try:
         best=min(fits,key=lambda pick:(-sum(f for _,f in pick),sum(r["minutes"] for r,_ in pick),
                                        tuple(r["code"] for r,_ in pick)))
@@ -41,7 +45,7 @@ def choose(station, rows, default, probabilities):
     ordered=[(row,score,"primary") for row,score in best]
     for row,_ in best:
         alternate=[(r,p) for r,p in groups[row["kind"]]
-                   if r["code"]!=row["code"] and used-row["minutes"]+r["minutes"]<=station["mins"]]
+                   if r["code"]!=row["code"] and used-row["minutes"]+r["minutes"]<=budget]
         if alternate:
             change,score=min(alternate,key=lambda item:(-item[1],item[0]["minutes"],item[0]["code"]))
             ordered.append((change,score,"alternate"))
@@ -62,6 +66,69 @@ def issue(conn,body,_role):
                      [(key,index,row["code"],row["epoch"],score,status)
                       for index,(row,score,status) in enumerate(fragments,1)])
     return inspect(conn,{"pack":key},"operator")
+
+
+def station_selections(conn,station_code):
+    """One witnessed selection per phase gathered from every pack ever issued to the station."""
+    rows=conn.execute(
+        "SELECT e.code AS excerpt,e.caption,e.kind AS phase,e.minutes,e.source_page AS page,"
+        "b.code AS booklet,b.state AS source_state,b.epoch "
+        "FROM uses u JOIN sightings s ON s.id=u.sighting JOIN packs p ON p.code=s.pack "
+        "JOIN excerpts e ON e.code=s.excerpt JOIN booklets b ON b.code=e.booklet "
+        "WHERE p.station=? AND u.mark='selected' ORDER BY u.selected,s.id",
+        (station_code,),
+    ).fetchall()
+    chosen={}
+    for row in rows:
+        if row["phase"] in chosen and chosen[row["phase"]]["excerpt"]!=row["excerpt"]:
+            raise BusinessError("Two witnessed selections disagree on one teaching phase")
+        chosen.setdefault(row["phase"],row)
+    return chosen
+
+
+def reissue(conn,body,_role):
+    key=parse.code(body["code"],"evidence pack")
+    event=program.station(conn,body["station"])
+    if event["state"] not in ("booked","live"):
+        raise BusinessError("Only a booked or live demonstration may re-plan evidence")
+    badge=program.qualified(conn,event)
+    current=conn.execute("SELECT * FROM packs WHERE station=? AND state='issued'",
+                         (event["station"],)).fetchone()
+    if current is None:
+        raise BusinessError("Station has no issued evidence pack to re-plan")
+    carried=station_selections(conn,event["station"])
+    if len(carried)==len(manuals.PARTS):
+        raise BusinessError("Every teaching phase already holds a witnessed selection")
+    consumed=sum(row["minutes"] for row in carried.values())
+    remaining=event["mins"]-consumed
+    if remaining < 0:
+        raise BusinessError("Witnessed selections already exceed the station teaching time")
+    unfinished=[kind for kind in manuals.PARTS if kind not in carried]
+    rows,default,scores=ranked_fragments(conn,event)
+    covered={row["kind"] for row in rows}
+    missing=[kind for kind in unfinished if kind not in covered]
+    try:
+        duration,fragments=choose(event,rows,default,scores,phases=unfinished,budget=remaining)
+    except BusinessError as error:
+        detail=[f"remaining budget {remaining} minutes"]
+        if missing:
+            detail.append("uncovered phases "+",".join(missing))
+        raise BusinessError(
+            "Re-planning cannot cover every unfinished phase: "+"; ".join(detail)) from error
+    conn.execute("UPDATE packs SET state='superseded' WHERE code=?", (current["code"],))
+    conn.execute("INSERT INTO packs VALUES(?,?,?,?,?,?,'issued')",
+                 (key,event["station"],event["revision"],badge["revision"],duration,len(fragments)))
+    conn.executemany("INSERT INTO candidates VALUES(?,?,?,?,?,?)",
+                     [(key,index,row["code"],row["epoch"],score,status)
+                      for index,(row,score,status) in enumerate(fragments,1)])
+    plan=inspect(conn,{"pack":key},"operator")
+    plan["carried"]=[
+        {"phase":row["phase"],"excerpt":row["excerpt"],"minutes":row["minutes"],
+         "source_open":row["source_state"]=="open"}
+        for row in (carried[kind] for kind in manuals.PARTS if kind in carried)
+    ]
+    plan["remaining_minutes"]=remaining
+    return plan
 
 
 def usable(conn,record,excerpt):
@@ -106,19 +173,19 @@ def collect(conn,body,_role):
     record=pack(conn,body["pack"])
     if record["state"]!="issued" or program.station(conn,record["station"])["state"]!="finished":
         raise BusinessError("Collection requires a completed floor demonstration")
-    selected=conn.execute(
-        "SELECT s.excerpt FROM sightings s JOIN uses u ON u.sighting=s.id "
-        "WHERE s.pack=? AND u.mark='selected' ORDER BY s.first_seen,s.excerpt", (record["code"],),
-    ).fetchall()
-    excerpts=[usable(conn,record,row["excerpt"])[1] for row in selected]
-    expected=sorted(manuals.PARTS)
-    if sorted(row["kind"] for row in excerpts)!=expected:
-        raise BusinessError("Completed evidence requires one witnessed selection per phase")
     event=program.station(conn,record["station"])
+    selected=station_selections(conn,event["station"])
+    if sorted(selected)!=sorted(manuals.PARTS):
+        raise BusinessError("Completed evidence requires one witnessed selection per phase")
+    excerpts=[selected[kind] for kind in manuals.PARTS]
     if sum(row["minutes"] for row in excerpts)>event["mins"]:
         raise BusinessError("Witnessed alternates exceed the teaching time")
     conn.execute("UPDATE packs SET state='collected' WHERE code=?",(record["code"],))
-    return {"pack":pack(conn,record["code"]),"selected":[
-        {"excerpt":row["code"],"caption":row["caption"],"phase":row["kind"],
-         "booklet":row["booklet"],"page":row["source_page"]} for row in excerpts
-    ]}
+    out=[]
+    for row in excerpts:
+        item={"excerpt":row["excerpt"],"caption":row["caption"],"phase":row["phase"],
+              "minutes":row["minutes"],"source_state":row["source_state"]}
+        if row["source_state"]=="open":
+            item.update({"booklet":row["booklet"],"page":row["page"]})
+        out.append(item)
+    return {"pack":pack(conn,record["code"]),"selected":out}

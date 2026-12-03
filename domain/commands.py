@@ -18,6 +18,7 @@ OPERATIONS={
     "station-status":(program.status,ALL),
     "presenter-free":(program.free_intervals,DESK),
     "pack-issue":(variants.issue,DESK),
+    "pack-reissue":(variants.reissue,DESK),
     "pack-inspect":(variants.inspect,ALL),
     "pack-collect":(variants.collect,DESK),
     "exposure":(events.expose,DESK),
